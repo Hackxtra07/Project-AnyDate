@@ -1,202 +1,155 @@
 """
-Database manager for Calendar Notes & Analytics application
+Database manager for Calendar Notes & Analytics application using MongoDB Atlas
 """
 
-import sqlite3
+import pymongo
+from pymongo import MongoClient
+from bson import ObjectId
 from typing import Optional, List, Dict, Any
 from datetime import datetime
 import os
 
 class DatabaseManager:
-    """Manage database operations for the application"""
+    """Manage database operations for the application using MongoDB"""
     
-    def __init__(self, db_path: str = "calendar_notes.db"):
-        self.db_path = db_path
+    def __init__(self, connection_string: str = "mongodb+srv://manankamboj66_db_user:HeZJf1a7BKEQq3IF@globaldb.jmzxyvp.mongodb.net/?appName=GlobalDB"):
+        self.client = MongoClient(connection_string)
+        self.db = self.client['calendar_notes']
+        self.checkbox_types = self.db['checkbox_types']
+        self.days = self.db['days']
         self.init_database()
     
     def init_database(self):
-        """Initialize database tables"""
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        
-        # Checkbox types table
-        cursor.execute('''
-            CREATE TABLE IF NOT EXISTS checkbox_types (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL,
-                category TEXT DEFAULT 'General',
-                color TEXT DEFAULT '#007ACC',
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-        ''')
-        
-        # Days table
-        cursor.execute('''
-            CREATE TABLE IF NOT EXISTS days (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                date TEXT UNIQUE NOT NULL,
-                notes TEXT,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-        ''')
-        
-        # Checkboxes table
-        cursor.execute('''
-            CREATE TABLE IF NOT EXISTS checkboxes (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                day_id INTEGER NOT NULL,
-                checkbox_type_id INTEGER NOT NULL,
-                checked BOOLEAN DEFAULT 0,
-                time TEXT,
-                notes TEXT,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                FOREIGN KEY (day_id) REFERENCES days(id),
-                FOREIGN KEY (checkbox_type_id) REFERENCES checkbox_types(id)
-            )
-        ''')
-        
-        conn.commit()
-        conn.close()
+        """Initialize database and indexes"""
+        try:
+            # Create essential indexes
+            self.days.create_index("date", unique=True)
+            
+            # Seed default checkbox types if none exist
+            if self.checkbox_types.count_documents({}) == 0:
+                defaults = [
+                    {"name": "Exercise", "color": "#4CAF50", "category": "Health"},
+                    {"name": "Reading", "color": "#2196F3", "category": "Personal"},
+                    {"name": "Coding", "color": "#9C27B0", "category": "Work"},
+                    {"name": "Meditation", "color": "#FF9800", "category": "Health"}
+                ]
+                for d in defaults:
+                    self.add_checkbox_type(d['name'], d['color'], d['category'])
+        except Exception as e:
+            print(f"Database initialization error: {e}")
     
     def add_checkbox_type(self, name: str, color: str = "#007ACC", category: str = "General"):
         """Add a new checkbox type"""
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        cursor.execute('''
-            INSERT INTO checkbox_types (name, color, category)
-            VALUES (?, ?, ?)
-        ''', (name, color, category))
-        conn.commit()
-        conn.close()
+        self.checkbox_types.insert_one({
+            "name": name,
+            "color": color,
+            "category": category,
+            "created_at": datetime.now()
+        })
     
     def get_checkbox_types(self) -> List[Dict[str, Any]]:
         """Get all checkbox types"""
-        conn = sqlite3.connect(self.db_path)
-        conn.row_factory = sqlite3.Row
-        cursor = conn.cursor()
-        cursor.execute('SELECT * FROM checkbox_types')
-        results = [dict(row) for row in cursor.fetchall()]
-        conn.close()
+        results = list(self.checkbox_types.find())
+        for r in results:
+            r['id'] = str(r['_id'])
         return results
     
     def get_day_data(self, date: str) -> Dict[str, Any]:
         """Get all data for a specific day"""
-        conn = sqlite3.connect(self.db_path)
-        conn.row_factory = sqlite3.Row
-        cursor = conn.cursor()
+        day_doc = self.days.find_one({"date": date})
         
-        # Get day data
-        cursor.execute('SELECT * FROM days WHERE date = ?', (date,))
-        day_row = cursor.fetchone()
-        day_data = dict(day_row) if day_row else None
+        # Get all checkbox types for joining
+        types_list = self.get_checkbox_types()
+        types_map = {t['id']: t for t in types_list}
         
-        # Get checkboxes for this day
-        if day_data:
-            cursor.execute('''
-                SELECT c.*, ct.name, ct.color
-                FROM checkboxes c
-                JOIN checkbox_types ct ON c.checkbox_type_id = ct.id
-                WHERE c.day_id = ?
-            ''', (day_data['id'],))
-            checkboxes = [dict(row) for row in cursor.fetchall()]
-        else:
-            checkboxes = []
+        day_data = None
+        checkboxes = []
         
-        conn.close()
+        if day_doc:
+            day_data = {
+                'id': str(day_doc['_id']),
+                'date': day_doc['date'],
+                'notes': day_doc.get('notes', ''),
+                'created_at': day_doc.get('created_at'),
+                'updated_at': day_doc.get('updated_at')
+            }
+            
+            raw_checkboxes = day_doc.get('checkboxes', [])
+            for cb in raw_checkboxes:
+                tid = cb.get('checkbox_type_id')
+                if tid in types_map:
+                    cb['name'] = types_map[tid]['name']
+                    cb['color'] = types_map[tid]['color']
+                checkboxes.append(cb)
+        
         return {'day_data': day_data, 'checkboxes': checkboxes}
     
     def save_day_data(self, date: str, notes: str, checkboxes_data: List[Dict[str, Any]]):
         """Save day data and checkboxes"""
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
+        # checkboxes_data is expected to be a list of dicts with checkbox_type_id
         
-        # Get or create day
-        cursor.execute('SELECT id FROM days WHERE date = ?', (date,))
-        day_row = cursor.fetchone()
+        update_doc = {
+            "notes": notes,
+            "checkboxes": checkboxes_data,
+            "updated_at": datetime.now()
+        }
         
-        if day_row:
-            day_id = day_row[0]
-            cursor.execute('UPDATE days SET notes = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?', 
-                         (notes, day_id))
-        else:
-            cursor.execute('INSERT INTO days (date, notes) VALUES (?, ?)', (date, notes))
-            day_id = cursor.lastrowid
-        
-        # Clear existing checkboxes for this day
-        cursor.execute('DELETE FROM checkboxes WHERE day_id = ?', (day_id,))
-        
-        # Insert new checkboxes
-        for checkbox in checkboxes_data:
-            cursor.execute('''
-                INSERT INTO checkboxes (day_id, checkbox_type_id, checked, time, notes)
-                VALUES (?, ?, ?, ?, ?)
-            ''', (
-                day_id,
-                checkbox['checkbox_type_id'],
-                checkbox['checked'],
-                checkbox['time'],
-                checkbox['notes']
-            ))
-        
-        conn.commit()
-        conn.close()
+        self.days.update_one(
+            {"date": date},
+            {
+                "$set": update_doc,
+                "$setOnInsert": {"created_at": datetime.now()}
+            },
+            upsert=True
+        )
     
     def get_analytics_data(self, start_date: str, end_date: str) -> Dict[str, Any]:
         """Get analytics data for a date range"""
-        conn = sqlite3.connect(self.db_path)
-        conn.row_factory = sqlite3.Row
-        cursor = conn.cursor()
+        query = {"date": {"$gte": start_date, "$lte": end_date}}
+        days_in_range = list(self.days.find(query))
         
         # Most checked items
-        cursor.execute('''
-            SELECT ct.name, COUNT(*) as count
-            FROM checkboxes c
-            JOIN checkbox_types ct ON c.checkbox_type_id = ct.id
-            JOIN days d ON c.day_id = d.id
-            WHERE c.checked = 1 AND d.date BETWEEN ? AND ?
-            GROUP BY ct.id
-            ORDER BY count DESC
-        ''', (start_date, end_date))
-        most_checked = [dict(row) for row in cursor.fetchall()]
+        activity_counts = {}
+        missed_counts = {}
         
-        # Least done items
-        cursor.execute('''
-            SELECT ct.name, COUNT(*) as count
-            FROM checkboxes c
-            JOIN checkbox_types ct ON c.checkbox_type_id = ct.id
-            JOIN days d ON c.day_id = d.id
-            WHERE c.checked = 0 AND d.date BETWEEN ? AND ?
-            GROUP BY ct.id
-            ORDER BY count DESC
-        ''', (start_date, end_date))
-        least_checked = [dict(row) for row in cursor.fetchall()]
+        for day in days_in_range:
+            for cb in day.get('checkboxes', []):
+                tid = cb.get('checkbox_type_id')
+                name = "Unknown"
+                # Find name from type collection or embedded
+                # In our save_day_data we don't embed name, but we can look it up
+                # Actually, let's look up once for all
+                if tid not in activity_counts:
+                    type_doc = self.checkbox_types.find_one({"_id": ObjectId(tid)})
+                    name = type_doc['name'] if type_doc else "Unknown"
+                    activity_counts[tid] = {"name": name, "count": 0}
+                    missed_counts[tid] = {"name": name, "count": 0}
+                
+                if cb.get('checked'):
+                    activity_counts[tid]["count"] += 1
+                else:
+                    missed_counts[tid]["count"] += 1
+        
+        most_checked = sorted(activity_counts.values(), key=lambda x: x['count'], reverse=True)
+        least_checked = sorted(missed_counts.values(), key=lambda x: x['count'], reverse=True)
         
         # Daily completion rates
-        cursor.execute('''
-            SELECT 
-                d.date,
-                COUNT(*) as total,
-                SUM(CASE WHEN c.checked = 1 THEN 1 ELSE 0 END) as completed
-            FROM days d
-            LEFT JOIN checkboxes c ON d.id = c.day_id
-            WHERE d.date BETWEEN ? AND ?
-            GROUP BY d.date
-            ORDER BY d.date
-        ''', (start_date, end_date))
-        
         daily_data = []
-        for row in cursor.fetchall():
-            total = row['total'] or 1
-            completed = row['completed'] or 0
+        for day in days_in_range:
+            checkboxes = day.get('checkboxes', [])
+            total = len(checkboxes)
+            completed = sum(1 for cb in checkboxes if cb.get('checked'))
+            
             daily_data.append({
-                'date': row['date'],
-                'total': total,
+                'date': day['date'],
+                'total': total if total > 0 else 1,
                 'completed': completed,
                 'completion_rate': completed / total if total > 0 else 0
             })
         
-        conn.close()
+        # Sort daily data by date
+        daily_data.sort(key=lambda x: x['date'])
+        
         return {
             'most_checked': most_checked,
             'least_checked': least_checked,

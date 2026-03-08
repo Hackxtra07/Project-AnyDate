@@ -1,2 +1,4 @@
 PyQt6==6.6.1
 PyQt6-sip==13.6.0
+pymongo[srv]==4.6.1
+dnspython==2.5.0
