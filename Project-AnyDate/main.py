@@ -6,14 +6,14 @@ from typing import TYPE_CHECKING
 os.environ['QT_QPA_PLATFORM_PLUGIN_PATH'] = ''
 os.environ['QT_DEBUG_PLUGINS'] = '0'
 
-from PyQt6.QtWidgets import (QApplication, QMainWindow, QVBoxLayout, QHBoxLayout, 
-                             QWidget, QTabWidget, QCalendarWidget, QTextEdit, 
-                             QPushButton, QListWidget, QLineEdit, QComboBox, 
+from PyQt6.QtWidgets import (QApplication, QMainWindow, QVBoxLayout, QHBoxLayout,
+                             QWidget, QTabWidget, QCalendarWidget, QTextEdit,
+                             QPushButton, QListWidget, QLineEdit, QComboBox,
                              QColorDialog, QLabel, QFrame, QCheckBox, QTimeEdit,
-                             QMessageBox, QSplitter, QScrollArea)
-from PyQt6.QtCore import Qt, QDate, QTime, pyqtSignal
+                             QMessageBox, QSplitter, QScrollArea, QStatusBar)
+from PyQt6.QtCore import Qt, QDate, QTime, QTimer, pyqtSignal
 from PyQt6.QtGui import QFont, QPalette, QColor
-from database import DatabaseManager
+from hybrid_db import HybridDatabaseManager
 from datetime import datetime
 
 # Type checking only
@@ -331,33 +331,106 @@ class AnalyticsTab(QWidget):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.db_manager = DatabaseManager()
+        # Create hybrid DB; the callback is called from a worker thread
+        # so we forward it via a QTimer to the GUI thread.
+        self.db_manager = HybridDatabaseManager(
+            on_status_change=self._on_db_status_change
+        )
+        self._pending_status: tuple = (self.db_manager.is_online, 0)
         self.init_ui()
-    
+        # Poll the pending-status flag on GUI thread (safe)
+        self._status_timer = QTimer(self)
+        self._status_timer.timeout.connect(self._apply_pending_status)
+        self._status_timer.start(500)
+        # Apply initial status
+        self._apply_pending_status()
+
+    def _on_db_status_change(self, is_online: bool, pending: int):
+        """Called from background thread — just stash the values."""
+        self._pending_status = (is_online, pending)
+
+    def _apply_pending_status(self):
+        """Apply the most recent status on the GUI thread."""
+        is_online, pending = self._pending_status
+        if is_online:
+            dot = "🟢"
+            mode = "Online — MongoDB Atlas"
+            color = "#27ae60"
+        else:
+            dot = "🔴"
+            mode = "Offline — SQLite (local)"
+            color = "#e74c3c"
+
+        self._status_label.setText(f"{dot}  {mode}")
+        self._status_label.setStyleSheet(
+            f"color: {color}; font-weight: bold; padding: 0 8px;"
+        )
+        if pending > 0:
+            self._pending_label.setText(f"⏳ {pending} record(s) pending sync")
+            self._pending_label.show()
+        else:
+            self._pending_label.hide()
+
+    def _manual_sync(self):
+        msg = self.db_manager.manual_sync()
+        QMessageBox.information(self, "Sync Result", msg)
+
+    def closeEvent(self, event):
+        self.db_manager.shutdown()
+        super().closeEvent(event)
+
     def init_ui(self):
         self.setWindowTitle("Advanced Calendar Notes & Analytics")
         self.setGeometry(100, 100, 1200, 800)
-        
+
         # Apply modern styling
         self.apply_styling()
-        
+
+        # ── Status bar ──────────────────────────────────────────────
+        status_bar = QStatusBar()
+        self.setStatusBar(status_bar)
+
+        self._status_label = QLabel("⏳  Connecting…")
+        self._status_label.setStyleSheet(
+            "color: #f39c12; font-weight: bold; padding: 0 8px;"
+        )
+        status_bar.addWidget(self._status_label)
+
+        self._pending_label = QLabel()
+        self._pending_label.setStyleSheet(
+            "color: #f39c12; padding: 0 8px;"
+        )
+        self._pending_label.hide()
+        status_bar.addWidget(self._pending_label)
+
+        sync_btn = QPushButton("🔄  Sync Now")
+        sync_btn.setFixedHeight(24)
+        sync_btn.setStyleSheet(
+            "QPushButton { background:#007ACC; color:white; border:none;"
+            " padding:2px 10px; border-radius:4px; font-size:11px; }"
+            "QPushButton:hover { background:#005a9e; }"
+        )
+        sync_btn.clicked.connect(self._manual_sync)  # pyright: ignore
+        status_bar.addPermanentWidget(sync_btn)
+        # ────────────────────────────────────────────────────────────
+
         # Create central widget and tabs
         central_widget = QWidget()
         self.setCentralWidget(central_widget)
-        
+
         layout = QVBoxLayout()
         central_widget.setLayout(layout)
-        
+
         self.tabs = QTabWidget()
-        
+
         # Calendar tab
         self.calendar_tab = CalendarTab(self.db_manager)
         self.tabs.addTab(self.calendar_tab, "Calendar & Notes")
-        
+
         # Analytics tab
         self.analytics_tab = AnalyticsTab(self.db_manager)
         self.tabs.addTab(self.analytics_tab, "Analytics")
-        
+
         layout.addWidget(self.tabs)
     
     def apply_styling(self):
